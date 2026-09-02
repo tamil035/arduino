@@ -1,0 +1,318 @@
+/* nrf24l01p.cpp -- Handle communication with the nrf24l01+ chip.
+ *
+ * Copyright (C) 2014 Alexandre Clienti
+ * Copyright (C) 2016 Suxsem
+ *
+ * This software may be modified and distributed under the terms
+ * of the MIT license. See the LICENSE file for details.
+ */
+
+#include "nrf24l01p.h"
+
+static uint8_t rf_setup;
+
+nrf24l01p::nrf24l01p()
+{
+  rf_setup = 0x0F;
+}
+
+nrf24l01p::~nrf24l01p()
+{
+  /* EMPTY */
+}
+
+void nrf24l01p::setPins(uint8_t cePin, uint8_t csPin)
+{
+  mCePin = cePin;
+  mCsPin = csPin;
+
+  pinMode(mCePin, OUTPUT);
+  pinMode(mCsPin, OUTPUT);
+
+  setCeLow();
+  setCsHigh();
+}
+
+void nrf24l01p::setPwr(uint8_t power)
+{
+  mPower = power;
+}
+
+void nrf24l01p::init(uint8_t payloadSize)
+{
+  // Initialize SPI
+  SPI.begin();
+
+  mPayloadSize = payloadSize;
+
+  SPI.setDataMode(SPI_MODE0);
+  SPI.setClockDivider(SPI_CLOCK_DIV2);
+}
+
+uint8_t nrf24l01p::rxMode()
+{
+  setCeLow();
+
+  // Enable CRC (2 bytes)
+  writeRegister(CONFIG, _BV(EN_CRC) | _BV(CRCO));
+  delayMicroseconds(100);
+
+  // Disable auto acknowledgment
+  writeRegister(EN_AA, 0x00);
+
+  // Enable first data pipe
+  writeRegister(EN_RXADDR, 0x01);
+
+  // 5 byte address
+  writeRegister(SETUP_AW, 0x03);
+
+  // Retransmit settings
+  writeRegister(SETUP_RETR, 0xFF);
+
+  // RF channel
+  writeRegister(RF_CH, 0x00);
+
+  // 250 Kbps
+  setBitrate(NRF24L01_BR_250K);
+
+  // Set RF power
+  setPower(mPower);
+
+  // Clear status register
+  writeRegister(STATUS, 0x70);
+
+  // 10 byte RX payload
+  writeRegister(RX_PW_P0, 0x0A);
+
+  // FIFO status
+  writeRegister(FIFO_STATUS, 0x00);
+
+  delay(50);
+
+  // Flush FIFOs
+  flushTx();
+  flushRx();
+
+  delayMicroseconds(100);
+
+  // Power up
+  writeRegister(
+    CONFIG,
+    _BV(EN_CRC) |
+    _BV(CRCO) |
+    _BV(PWR_UP)
+  );
+
+  delayMicroseconds(100);
+
+  // Power up + RX mode
+  writeRegister(
+    CONFIG,
+    _BV(EN_CRC) |
+    _BV(CRCO) |
+    _BV(PWR_UP) |
+    _BV(PRIM_RX)
+  );
+
+  delayMicroseconds(100);
+
+  // CE HIGH -> start receiving
+  setCeHigh();
+
+  delayMicroseconds(100);
+
+  // FIX:
+  // rxMode() is declared as uint8_t, therefore it must return a value.
+  return 0;
+}
+
+uint8_t nrf24l01p::readRegister(uint8_t reg)
+{
+  setCsLow();
+
+  SPI.transfer(
+    R_REGISTER | (REGISTER_MASK & reg)
+  );
+
+  uint8_t result = SPI.transfer(0xFF);
+
+  setCsHigh();
+
+  return result;
+}
+
+uint8_t nrf24l01p::writeRegister(
+  uint8_t reg,
+  const uint8_t* buf,
+  uint8_t len
+)
+{
+  setCsLow();
+
+  uint8_t result = SPI.transfer(
+    W_REGISTER | (REGISTER_MASK & reg)
+  );
+
+  while (len--)
+  {
+    SPI.transfer(*buf++);
+  }
+
+  setCsHigh();
+
+  return result;
+}
+
+uint8_t nrf24l01p::writeRegister(
+  uint8_t reg,
+  uint8_t value
+)
+{
+  setCsLow();
+
+  uint8_t result = SPI.transfer(
+    W_REGISTER | (REGISTER_MASK & reg)
+  );
+
+  SPI.transfer(value);
+
+  setCsHigh();
+
+  return result;
+}
+
+uint8_t nrf24l01p::setAddress(
+  const uint8_t* buf,
+  uint8_t len
+)
+{
+  return writeRegister(
+    RX_ADDR_P0,
+    buf,
+    len
+  );
+}
+
+uint8_t nrf24l01p::readPayload(
+  void* buf,
+  uint8_t len
+)
+{
+  uint8_t result;
+
+  uint8_t* current =
+    reinterpret_cast<uint8_t*>(buf);
+
+  uint8_t data_len =
+    min(len, mPayloadSize);
+
+  uint8_t blank_len =
+    mPayloadSize - data_len;
+
+  setCsLow();
+
+  result = SPI.transfer(R_RX_PAYLOAD);
+
+  while (data_len--)
+  {
+    *current++ = SPI.transfer(0xFF);
+  }
+
+  while (blank_len--)
+  {
+    SPI.transfer(0xFF);
+  }
+
+  setCsHigh();
+
+  return result;
+}
+
+uint8_t nrf24l01p::flushRx()
+{
+  setCsLow();
+
+  uint8_t result =
+    SPI.transfer(FLUSH_RX);
+
+  setCsHigh();
+
+  return result;
+}
+
+uint8_t nrf24l01p::flushTx()
+{
+  setCsLow();
+
+  uint8_t result =
+    SPI.transfer(FLUSH_TX);
+
+  setCsHigh();
+
+  return result;
+}
+
+uint8_t nrf24l01p::setBitrate(uint8_t bitrate)
+{
+  /*
+   * Bit 0 -> RF_DR_HIGH
+   * Bit 1 -> RF_DR_LOW
+   *
+   * 250 Kbps is valid for nRF24L01+
+   */
+
+  rf_setup =
+    (rf_setup & 0xD7) |
+    ((bitrate & 0x02) << 4) |
+    ((bitrate & 0x01) << 3);
+
+  return writeRegister(
+    RF_SETUP,
+    rf_setup
+  );
+}
+
+uint8_t nrf24l01p::setPower(uint8_t power)
+{
+  uint8_t nrf_power = 0;
+
+  switch (power)
+  {
+    case PWRLOW:
+      nrf_power = 0;
+      break;
+
+    case PWRMEDIUM:
+      nrf_power = 1;
+      break;
+
+    case PWRHIGH:
+      nrf_power = 2;
+      break;
+
+    case PWRMAX:
+      nrf_power = 3;
+      break;
+
+    default:
+      nrf_power = 0;
+      break;
+  }
+
+  /*
+   * Power range:
+   * 0 = -18 dBm
+   * 1 = -12 dBm
+   * 2 = -6 dBm
+   * 3 = 0 dBm
+   */
+
+  rf_setup =
+    (rf_setup & 0xF9) |
+    ((nrf_power & 0x03) << 1);
+
+  return writeRegister(
+    RF_SETUP,
+    rf_setup
+  );
+}
